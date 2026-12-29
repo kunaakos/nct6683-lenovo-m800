@@ -1,0 +1,224 @@
+--- upstream/nct6683.c
++++ patched/nct6683.c
+@@ -26,6 +26,7 @@
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/jiffies.h>
+ #include <linux/hwmon.h>
+ #include <linux/hwmon-sysfs.h>
+@@ -169,6 +170,27 @@
+ #define NCT6683_FAN_CFG_REQ		0x80
+ #define NCT6683_FAN_CFG_DONE		0x40
+ 
++/*
++ * Fan control on customer ID 0x0201. Register names follow the out-of-tree
++ * nct6687d driver; the behaviour below was observed on the Lenovo ThinkCentre
++ * M800 (NCT6683D, EC firmware 1.0 build 12/30/15):
++ *  - The EC only follows a channel's target while its FAN_CTRL_MODE bit is
++ *    set. The BIOS "Full Speed" profile itself sets the bits with target 255.
++ *  - The targets are locked outside the configuration phase.
++ *  - FAN_CFG_REQ enters the phase, unlocks the targets and pauses the fan
++ *    engine (every channel holds its duty).
++ *  - FAN_CFG_RESUME (0x00) restarts the engine, which applies the targets
++ *    and mode bits; the EC stays in the configuration phase.
++ *  - FAN_CFG_DONE ends the phase and clears the targets and mode bits: the
++ *    firmware's own fan profile takes over every channel again.
++ *  - Suspend to RAM resets fan control to the firmware as well.
++ */
++#define NCT6683_REG_FAN_CTRL_MODE	0xa00
++#define NCT6683_FAN_CFG_RESUME		0x00
++#define NCT6683_REG_FAN_ENGINE_STS	0xcf8
++#define NCT6683_FAN_STS_PHASE		BIT(3)	/* EC is in its configuration phase */
++#define NCT6683_FAN_STS_LOCK		BIT(6)	/* targets are locked */
++
+ #define NCT6683_REG_CUSTOMER_ID		0x602
+ #define NCT6683_CUSTOMER_ID_INTEL	0x805
+ #define NCT6683_CUSTOMER_ID_MITAC	0xa0e
+@@ -910,6 +932,64 @@
+ 	.base = 1,
+ };
+ 
++/*
++ * Ask the EC firmware to take a new duty cycle for one pwm channel.
++ * Caller must hold data->update_lock.
++ */
++static int nct6683_write_pwm(struct nct6683_data *data, int index, u8 val)
++{
++	u8 sts, mode, target;
++	int ret;
++
++	/* 1. Unless the phase is already open (0x00 leaves it open), wait until nothing is pending */
++	sts = nct6683_read(data, NCT6683_REG_FAN_ENGINE_STS);
++	if ((sts & (NCT6683_FAN_STS_PHASE | NCT6683_FAN_STS_LOCK)) != NCT6683_FAN_STS_PHASE &&
++	    read_poll_timeout(nct6683_read, sts,
++			      !(sts & NCT6683_FAN_STS_PHASE) &&
++			      !(nct6683_read(data, NCT6683_REG_FAN_CFG_CTRL) & NCT6683_FAN_CFG_REQ),
++			      2000, USEC_PER_SEC, false, data, NCT6683_REG_FAN_ENGINE_STS)) {
++		pr_warn("pwm%d: EC busy (sts 0x%02x), not written\n", index + 1, sts);
++		return -EBUSY;
++	}
++
++	/* 2. Request the phase: targets unlock, the fan engine pauses */
++	nct6683_write(data, NCT6683_REG_FAN_CFG_CTRL, NCT6683_FAN_CFG_REQ);
++	ret = read_poll_timeout(nct6683_read, sts,
++				(sts & (NCT6683_FAN_STS_PHASE | NCT6683_FAN_STS_LOCK)) ==
++				NCT6683_FAN_STS_PHASE,
++				2000, USEC_PER_SEC, false, data, NCT6683_REG_FAN_ENGINE_STS);
++	if (ret) {
++		pr_warn("pwm%d: EC did not unlock (sts 0x%02x)\n", index + 1, sts);
++		goto give_back;
++	}
++
++	/* 3. Target first, verified, then host control */
++	nct6683_write(data, NCT6683_REG_PWM_WRITE(index), val);
++	target = nct6683_read(data, NCT6683_REG_PWM_WRITE(index));
++	if (target != val) {
++		pr_warn("pwm%d=%u: target reads back 0x%02x\n", index + 1, val, target);
++		ret = -EIO;
++		goto give_back;
++	}
++	mode = nct6683_read(data, NCT6683_REG_FAN_CTRL_MODE);
++	nct6683_write(data, NCT6683_REG_FAN_CTRL_MODE, mode | BIT(index));
++	mode = nct6683_read(data, NCT6683_REG_FAN_CTRL_MODE);
++	if (!(mode & BIT(index))) {
++		pr_warn("pwm%d: mode bit did not stick (mode 0x%02x)\n", index + 1, mode);
++		ret = -EIO;
++		goto give_back;
++	}
++
++	/* 4. Resume the fan engine; it applies the new target */
++	nct6683_write(data, NCT6683_REG_FAN_CFG_CTRL, NCT6683_FAN_CFG_RESUME);
++	return 0;
++
++give_back:
++	/* Never leave the engine paused: end the phase, firmware takes over */
++	nct6683_write(data, NCT6683_REG_FAN_CFG_CTRL, NCT6683_FAN_CFG_DONE);
++	return ret;
++}
++
+ static ssize_t
+ show_pwm(struct device *dev, struct device_attribute *attr, char *buf)
+ {
+@@ -933,6 +1013,12 @@
+ 		return -EINVAL;
+ 
+ 	mutex_lock(&data->update_lock);
++	if (data->customer_id == NCT6683_CUSTOMER_ID_MSI) {
++		int err = nct6683_write_pwm(data, index, val);
++
++		mutex_unlock(&data->update_lock);
++		return err ? err : count;
++	}
+ 	nct6683_write(data, NCT6683_REG_FAN_CFG_CTRL, NCT6683_FAN_CFG_REQ);
+ 	usleep_range(1000, 2000);
+ 	nct6683_write(data, NCT6683_REG_PWM_WRITE(index), val);
+@@ -954,8 +1040,9 @@
+ 	if (!(data->have_pwm & (1 << pwm)))
+ 		return 0;
+ 
+-	/* Only update pwm values for Mitac boards */
+-	if (data->customer_id == NCT6683_CUSTOMER_ID_MITAC)
++	/* Only update pwm values for Mitac and customer ID 0x0201 boards */
++	if (data->customer_id == NCT6683_CUSTOMER_ID_MITAC ||
++	    data->customer_id == NCT6683_CUSTOMER_ID_MSI)
+ 		return attr->mode | S_IWUSR;
+ 
+ 	return attr->mode;
+@@ -1188,6 +1275,65 @@
+ 	}
+ }
+ 
++#ifdef NCT6683_DEBUGFS
++#include <linux/debugfs.h>
++#include <linux/seq_file.h>
++
++static int nct6683_regs_show(struct seq_file *s, void *unused)
++{
++	static const u16 ranges[][2] = { { 0x160, 0x167 }, { 0xa00, 0xa2f }, { 0xcf8, 0xcf8 } };
++	struct nct6683_data *data = s->private;
++	int i;
++	u16 reg;
++
++	mutex_lock(&data->update_lock);
++	for (i = 0; i < ARRAY_SIZE(ranges); i++)
++		for (reg = ranges[i][0]; reg <= ranges[i][1]; reg++)
++			seq_printf(s, "%04x: %02x\n", reg, nct6683_read(data, reg));
++	mutex_unlock(&data->update_lock);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(nct6683_regs);
++
++static void nct6683_debugfs_remove(void *dir)
++{
++	debugfs_remove_recursive(dir);
++}
++
++static void nct6683_debugfs_init(struct device *dev, struct nct6683_data *data)
++{
++	struct dentry *dir = debugfs_create_dir(dev_name(dev), NULL);
++
++	debugfs_create_file("ec_regs", 0400, dir, data, &nct6683_regs_fops);
++	devm_add_action_or_reset(dev, nct6683_debugfs_remove, dir);
++}
++#else
++static void nct6683_debugfs_init(struct device *dev, struct nct6683_data *data) { }
++#endif
++
++/*
++ * Fail-safe: when the driver lets go of the EC (module unload, reboot,
++ * poweroff), end the configuration phase. DONE clears every mode bit and
++ * target, so the BIOS fan profile is in charge again.
++ */
++static void nct6683_pwm_release(void *arg)
++{
++	struct nct6683_data *data = arg;
++
++	if (data->customer_id != NCT6683_CUSTOMER_ID_MSI)
++		return;
++
++	mutex_lock(&data->update_lock);
++	if (nct6683_read(data, NCT6683_REG_FAN_ENGINE_STS) & NCT6683_FAN_STS_PHASE)
++		nct6683_write(data, NCT6683_REG_FAN_CFG_CTRL, NCT6683_FAN_CFG_DONE);
++	mutex_unlock(&data->update_lock);
++}
++
++static void nct6683_shutdown(struct platform_device *pdev)
++{
++	nct6683_pwm_release(platform_get_drvdata(pdev));
++}
++
+ static int nct6683_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1198,6 +1344,7 @@
+ 	struct resource *res;
+ 	int groups = 0;
+ 	char build[16];
++	int err;
+ 
+ 	res = platform_get_resource(pdev, IORESOURCE_IO, 0);
+ 	if (!devm_request_region(dev, res->start, IOREGION_LENGTH, DRVNAME))
+@@ -1300,6 +1447,13 @@
+ 		 nct6683_read(data, NCT6683_REG_VERSION_LO),
+ 		 build);
+ 
++	/* Registered before hwmon, so the pwm files are gone when it runs */
++	err = devm_add_action_or_reset(dev, nct6683_pwm_release, data);
++	if (err)
++		return err;
++
++	nct6683_debugfs_init(dev, data);
++
+ 	hwmon_dev = devm_hwmon_device_register_with_groups(dev,
+ 			nct6683_device_names[data->kind], data, data->groups);
+ 	return PTR_ERR_OR_ZERO(hwmon_dev);
+@@ -1350,6 +1504,7 @@
+ 		.pm	= NCT6683_DEV_PM_OPS,
+ 	},
+ 	.probe		= nct6683_probe,
++	.shutdown	= nct6683_shutdown,
+ };
+ 
+ static int __init nct6683_find(int sioaddr, struct nct6683_sio_data *sio_data)
